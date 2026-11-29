@@ -164,12 +164,30 @@ def _get_historical_weekend_summary(year, event, event_name):
     )
 
 
-def _get_track_status_incidents(session):
+def _get_track_status_incidents(session, is_race_like=False):
     """Extract incidents (SC, VSC, Red Flag) from session track status."""
     incidents = []
     try:
         if not hasattr(session, "track_status") or session.track_status.empty:
             return incidents
+
+        lap_starts = None
+        if is_race_like:
+            laps = _safe_get_laps(session)
+            if (
+                laps is not None
+                and not laps.empty
+                and "LapNumber" in laps.columns
+                and "LapStartTime" in laps.columns
+            ):
+                grouped = (
+                    laps.dropna(subset=["LapNumber", "LapStartTime"])
+                    .groupby("LapNumber")["LapStartTime"]
+                    .min()
+                    .sort_index()
+                )
+                if not grouped.empty:
+                    lap_starts = grouped
 
         target_statuses = {"4": "Safety Car", "5": "Red Flag", "6": "VSC"}
         current_status = "1"
@@ -179,6 +197,11 @@ def _get_track_status_incidents(session):
             time = row["Time"]
             if status != current_status:
                 if status in target_statuses:
+                    lap_num = None
+                    if lap_starts is not None and pd.notna(time):
+                        started = lap_starts[lap_starts <= time]
+                        if not started.empty:
+                            lap_num = int(started.index[-1])
                     incidents.append(
                         {
                             "type": target_statuses[status],
@@ -187,6 +210,7 @@ def _get_track_status_incidents(session):
                                 if hasattr(time, "total_seconds")
                                 else None
                             ),
+                            "lap": lap_num,
                         }
                     )
                 current_status = status
@@ -201,8 +225,11 @@ def _get_track_status_incidents(session):
 def _extract_session_insights(session, results, s_name):
     """Helper to aggregate session-specific highlight data."""
     lname = s_name.lower()
+    is_race_like = "race" in lname or (
+        "sprint" in lname and "shootout" not in lname and "qualifying" not in lname
+    )
     insights = {
-        "incidents": _get_track_status_incidents(session),
+        "incidents": _get_track_status_incidents(session, is_race_like=is_race_like),
     }
 
     try:
