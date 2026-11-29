@@ -456,7 +456,11 @@ const isPracticeType = (name) => {
                   :class="inc.type.toLowerCase().replace(' ', '-')"
                   >{{ inc.type }}</span
                 >
-                <span class="time">T+{{ Math.floor(inc.time / 60) }}m</span>
+                <span class="time"
+                  ><template v-if="inc.lap">Lap {{ inc.lap }} · </template>T+{{
+                    Math.floor(inc.time / 60)
+                  }}m</span
+                >
               </li>
             </ul>
           </div>

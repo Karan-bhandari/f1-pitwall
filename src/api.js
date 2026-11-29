@@ -70,7 +70,7 @@ const CACHE_DURATION_HOURS = 24;
 const LIVE_WEEKEND_CACHE_HOURS = 0.25;
 const ETERNAL_CACHE_HOURS = 99999;
 const RECENT_WINDOW_MS = 48 * 60 * 60 * 1000;
-const CACHE_VERSION = 15;
+const CACHE_VERSION = 16;
 
 const API_BASE_URL =
   import.meta.env?.VITE_API_BASE_URL ||
@@ -117,6 +117,17 @@ function getEffectiveCacheHours(
   if (
     Array.isArray(data.events) &&
     data.events.some((e) => isWithinRecentWindow(e?.event_date, nowMs))
+  ) {
+    return LIVE_WEEKEND_CACHE_HOURS;
+  }
+
+  if (
+    isWithinRecentWindow(data.next_round?.date, nowMs) ||
+    isWithinRecentWindow(data.latest_round?.date, nowMs) ||
+    (Array.isArray(data.next_round?.sessions) &&
+      data.next_round.sessions.some((s) =>
+        isWithinRecentWindow(s?.utc || s?.date, nowMs),
+      ))
   ) {
     return LIVE_WEEKEND_CACHE_HOURS;
   }
