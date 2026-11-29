@@ -3,10 +3,12 @@ from flask import Flask, jsonify, redirect, request
 from flask_cors import CORS
 import fastf1
 import hmac
-import os
 import logging
+import os
+import posixpath
 import sys
 from pathlib import Path
+from urllib.parse import urlencode, urlparse, urlunparse
 
 try:
     from fastf1.internals.f1account import token_manager
@@ -100,11 +102,40 @@ def create_app():
             public_base = os.environ.get(
                 "PUBLIC_APP_URL", "https://kbkaran.com/f1-pitwall"
             ).rstrip("/")
-            if request.path.startswith("/api"):
-                qs = request.query_string.decode("utf-8", errors="ignore")
-                suffix = f"{request.path}?{qs}" if qs else request.path
-                return redirect(f"{public_base}{suffix}", code=307)
-            return redirect(f"{public_base}/", code=302)
+            base = urlparse(public_base)
+            if base.scheme not in ("http", "https") or not base.netloc:
+                base = urlparse("https://kbkaran.com/f1-pitwall")
+            base_path = base.path.rstrip("/")
+            safe_root = urlunparse(
+                (base.scheme, base.netloc, f"{base_path}/", "", "", "")
+            )
+
+            raw_path = request.path or ""
+            if "\\" not in raw_path and "\r" not in raw_path and "\n" not in raw_path:
+                clean_path = posixpath.normpath(raw_path)
+                if clean_path == "/api" or clean_path.startswith("/api/"):
+                    safe_qs = urlencode(list(request.args.lists()), doseq=True)
+                    target = urlunparse(
+                        (
+                            base.scheme,
+                            base.netloc,
+                            f"{base_path}{clean_path}",
+                            "",
+                            safe_qs,
+                            "",
+                        )
+                    )
+                    parsed = urlparse(target)
+                    if (
+                        parsed.scheme == base.scheme
+                        and parsed.netloc == base.netloc
+                        and (
+                            parsed.path == f"{base_path}/api"
+                            or parsed.path.startswith(f"{base_path}/api/")
+                        )
+                    ):
+                        return redirect(target, code=307)
+            return redirect(safe_root, code=302)
         return None
 
     @app.after_request
