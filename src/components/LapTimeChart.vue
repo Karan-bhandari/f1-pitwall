@@ -1,7 +1,7 @@
 <script setup>
 import { onMounted, onBeforeUnmount, ref, watch } from "vue";
 import Chart from "chart.js/auto";
-import { adjustColor, formatLapTime, TYRE_ICONS } from "../utils";
+import { resolveComparisonColors, formatLapTime, TYRE_ICONS } from "../utils";
 
 const props = defineProps({
   raceComparison: Object,
@@ -23,29 +23,20 @@ const renderChart = (data) => {
     chartInstance.destroy();
   }
 
-  const formatTeamColor = (color) => {
-    if (!color || typeof color !== "string") return null;
-    return `#${color.replace("#", "")}`;
-  };
-
   const hasDistinctDriver2 = Boolean(
     data.driver2 &&
     String(data.driver2.driver_number) !== String(data.driver1.driver_number),
   );
 
-  const driver1Color = formatTeamColor(data.driver1.team_color) || "#ff0000";
-  let driver2Color = hasDistinctDriver2
-    ? formatTeamColor(data.driver2.team_color) || "#0000ff"
-    : null;
-
-  // Simple same-team check
-  if (
-    hasDistinctDriver2 &&
-    driver1Color.toLowerCase() === driver2Color.toLowerCase()
-  ) {
-    // Lighten the second driver's color
-    driver2Color = adjustColor(driver1Color, 40);
-  }
+  const {
+    c1: driver1Color,
+    c2: driver2Color,
+    d2Dash,
+  } = resolveComparisonColors(
+    data.driver1.team_color,
+    hasDistinctDriver2 ? data.driver2.team_color || "#0000ff" : null,
+    { fallback1: "#ff0000", fallback2: "#0000ff" },
+  );
 
   const driver1Laps = data.driver1.laps;
   const driver2Laps = hasDistinctDriver2 ? data.driver2.laps : [];
@@ -286,6 +277,7 @@ const renderChart = (data) => {
       data: generateLapData(driver2Laps, maxLaps),
       borderColor: driver2Color,
       backgroundColor: driver2Color,
+      borderDash: d2Dash,
       tension: 0.2,
       fill: false,
       pointRadius: 4,

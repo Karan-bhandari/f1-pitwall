@@ -4,6 +4,7 @@ import { useRoute, RouterLink } from "vue-router";
 import F1Controls from "../components/F1Controls.vue";
 import F1Icon from "../components/F1Icon.vue";
 import TelemetryChart from "../components/TelemetryChart.vue";
+import HeadToHeadReplay from "../components/HeadToHeadReplay.vue";
 import LapTimeChart from "../components/LapTimeChart.vue";
 import RaceSummary from "../components/RaceSummary.vue";
 import QualifyingSummary from "../components/QualifyingSummary.vue";
@@ -69,6 +70,28 @@ const selectedLap2 = ref(null);
 const telemetryData = shallowRef(null);
 const isLoadingTelemetry = ref(false);
 const telemetryError = ref(null);
+const playhead = ref(null);
+
+const hasHeadToHeadReplay = computed(() => {
+  const td = telemetryData.value;
+  if (!td?.driver1 || !td?.driver2) return false;
+  if (String(td.driver1.driver_number) === String(td.driver2.driver_number)) {
+    return false;
+  }
+  const hasXY = (d) =>
+    Array.isArray(d.x) &&
+    Array.isArray(d.y) &&
+    d.x.length > 1 &&
+    d.y.length === d.x.length &&
+    d.x.some((v) => Number.isFinite(v));
+  return hasXY(td.driver1) && hasXY(td.driver2);
+});
+
+const handlePlayheadUpdate = (payload) => {
+  playhead.value = payload
+    ? { d1Distance: payload.d1Distance, d2Distance: payload.d2Distance }
+    : null;
+};
 
 // --- State Management ---
 const resetState = (level) => {
@@ -668,12 +691,20 @@ watch([selectedLap1, selectedLap2], fetchTelemetry);
       />
 
       <h3 v-if="telemetryData" class="section-title">Telemetry Analysis</h3>
+      <HeadToHeadReplay
+        v-if="hasHeadToHeadReplay"
+        :telemetryData="telemetryData"
+        :year="Number(year)"
+        :theme="theme"
+        @update:playhead="handlePlayheadUpdate"
+      />
       <TelemetryChart
         :telemetryData="telemetryData"
         :isLoading="isLoadingTelemetry"
         :error="telemetryError"
         :year="Number(year)"
         :theme="theme"
+        :playhead="hasHeadToHeadReplay ? playhead : null"
       />
     </template>
 

@@ -1,8 +1,10 @@
 from flask import Blueprint, request, jsonify
 import fastf1
+import math
 import pandas as pd
 import sys
 import traceback
+from ..corner_names import build_track_sections
 from ..utils import (
     validate_year,
     error_response,
@@ -222,14 +224,125 @@ def get_lap_telemetry():
                 )
             driver2_telemetry = driver2_lap.get_telemetry()
 
-        # Get circuit info for turns
-        circuit_info = session.get_circuit_info()
+        def _rotate_xy(x, y, rotation_deg):
+            if not rotation_deg:
+                return float(x), float(y)
+            theta = math.radians(rotation_deg)
+            cos_t = math.cos(theta)
+            sin_t = math.sin(theta)
+            return float(x * cos_t - y * sin_t), float(x * sin_t + y * cos_t)
+
+        # Get circuit info for turns, rotation, and sections
+        try:
+            circuit_info = session.get_circuit_info()
+        except Exception:
+            circuit_info = None
+
+        rotation = 0.0
+        if circuit_info is not None:
+            raw_rot = getattr(circuit_info, "rotation", None)
+            if raw_rot is not None and pd.notna(raw_rot):
+                rotation = float(raw_rot)
+
         turns = []
-        if circuit_info is not None and circuit_info.corners is not None:
+        if (
+            circuit_info is not None
+            and getattr(circuit_info, "corners", None) is not None
+        ):
             for _, turn in circuit_info.corners.iterrows():
-                turns.append(
-                    {"number": str(turn["Number"]), "distance": float(turn["Distance"])}
+                tx = turn.get("X")
+                ty = turn.get("Y")
+                if tx is not None and ty is not None and pd.notna(tx) and pd.notna(ty):
+                    rx, ry = _rotate_xy(float(tx), float(ty), rotation)
+                else:
+                    rx, ry = None, None
+                letter_raw = turn.get("Letter", "")
+                letter = (
+                    ""
+                    if letter_raw is None or pd.isna(letter_raw)
+                    else str(letter_raw).strip()
                 )
+                turns.append(
+                    {
+                        "number": str(turn["Number"]),
+                        "letter": letter,
+                        "x": rx,
+                        "y": ry,
+                        "distance": (
+                            float(turn["Distance"])
+                            if pd.notna(turn["Distance"])
+                            else None
+                        ),
+                    }
+                )
+
+        def _telemetry_max_distance(tel):
+            if tel is None or tel.empty or "Distance" not in tel.columns:
+                return 0.0
+            d_min = tel["Distance"].min()
+            d_max = tel["Distance"].max()
+            if pd.notna(d_min) and pd.notna(d_max):
+                return float(d_max - d_min)
+            return 0.0
+
+        track_length = round(
+            max(
+                _telemetry_max_distance(driver1_telemetry),
+                _telemetry_max_distance(driver2_telemetry),
+            ),
+            1,
+        )
+
+        event_obj = getattr(session, "event", None)
+        event_name_candidates = []
+        if event_obj is not None:
+            for col in ("Location", "EventName", "OfficialEventName"):
+                val = event_obj.get(col) if hasattr(event_obj, "get") else None
+                if val and pd.notna(val):
+                    event_name_candidates.append(str(val))
+        if event_key:
+            event_name_candidates.append(str(event_key))
+        sections = build_track_sections(
+            turns, track_length, " ".join(event_name_candidates)
+        )
+
+        def extract_xy(telemetry):
+            if (
+                telemetry is None
+                or telemetry.empty
+                or "X" not in telemetry.columns
+                or "Y" not in telemetry.columns
+            ):
+                return [], []
+            x_s = pd.to_numeric(telemetry["X"], errors="coerce")
+            y_s = pd.to_numeric(telemetry["Y"], errors="coerce")
+            valid = x_s.notna() & y_s.notna()
+            if rotation:
+                cos_t, sin_t = math.cos(math.radians(rotation)), math.sin(
+                    math.radians(rotation)
+                )
+                rx, ry = x_s * cos_t - y_s * sin_t, x_s * sin_t + y_s * cos_t
+            else:
+                rx, ry = x_s, y_s
+            return (
+                [float(v) if ok else None for v, ok in zip(rx, valid)],
+                [float(v) if ok else None for v, ok in zip(ry, valid)],
+            )
+
+        def _lap_sector_sec(lap_df, col):
+            if (
+                lap_df is None
+                or lap_df.empty
+                or col not in lap_df.columns
+                or pd.isna(lap_df[col].iloc[0])
+            ):
+                return None
+            val = lap_df[col].iloc[0]
+            return (
+                float(val.total_seconds())
+                if hasattr(val, "total_seconds")
+                else float(val)
+            )
 
         def format_telemetry(telemetry, driver_number, lap_number):
             if telemetry.empty:
@@ -276,6 +389,7 @@ def get_lap_telemetry():
             return telemetry_data
 
         def format_driver_telemetry(driver_number, lap_df, lap_number, telemetry):
+            xs, ys = extract_xy(telemetry)
             return {
                 **_driver_meta(session, driver_number),
                 "lap_number": lap_number,
@@ -292,11 +406,21 @@ def get_lap_telemetry():
                     and hasattr(lap_df["LapTime"].iloc[0], "total_seconds")
                     else None
                 ),
+                "sector_1_time": _lap_sector_sec(lap_df, "Sector1Time"),
+                "sector_2_time": _lap_sector_sec(lap_df, "Sector2Time"),
+                "sector_3_time": _lap_sector_sec(lap_df, "Sector3Time"),
+                "x": xs,
+                "y": ys,
                 "telemetry": format_telemetry(telemetry, driver_number, lap_number),
             }
 
         telemetry_comparison = {
-            "circuit_info": {"turns": turns},
+            "circuit_info": {
+                "rotation": rotation,
+                "track_length": track_length,
+                "turns": turns,
+                "sections": sections,
+            },
             "driver1": format_driver_telemetry(
                 driver1_number, driver1_lap, lap1_number, driver1_telemetry
             ),

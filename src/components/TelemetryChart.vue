@@ -2,7 +2,7 @@
 import { onMounted, onBeforeUnmount, ref, watch, computed } from "vue";
 import Chart from "chart.js/auto";
 import {
-  adjustColor,
+  resolveComparisonColors,
   convertSpeedKmh,
   getSpeedUnitLabel,
   unitSystem,
@@ -17,6 +17,10 @@ const props = defineProps({
   theme: {
     type: String,
     default: "dark",
+  },
+  playhead: {
+    type: Object,
+    default: null,
   },
 });
 
@@ -206,6 +210,72 @@ const createChart = (
     });
   }
 
+  const playheadPlugin = {
+    id: "playheadLine",
+    afterDraw: (chart) => {
+      const ph = props.playhead;
+      if (!ph) return;
+      const d1 = ph.d1Distance;
+      const d2 = ph.d2Distance;
+      const has1 = d1 !== null && d1 !== undefined && !Number.isNaN(d1);
+      const has2 = d2 !== null && d2 !== undefined && !Number.isNaN(d2);
+      if (!has1 && !has2) return;
+
+      const xAxis = chart.scales?.x;
+      const area = chart.chartArea;
+      if (!xAxis || !area) return;
+
+      const c = chart.ctx;
+      const ds0 = chart.data.datasets[0];
+      const ds1 = chart.data.datasets[1];
+      const col1 = ds0?.borderColor || "#3671C6";
+      const col2 = ds1?.borderColor || "#229971";
+      const dash2 = ds1?.borderDash || [];
+
+      const clampX = (dist) => {
+        const px = xAxis.getPixelForValue(dist);
+        if (px < xAxis.left || px > xAxis.right) return null;
+        return Math.round(px) + 0.5;
+      };
+
+      const x1 = has1 ? clampX(d1) : null;
+      const x2 = has2 ? clampX(d2) : null;
+      if (x1 === null && x2 === null) return;
+
+      c.save();
+
+      if (x1 !== null && x2 !== null && Math.abs(x1 - x2) >= 2) {
+        c.fillStyle = isDark
+          ? "rgba(255, 255, 255, 0.06)"
+          : "rgba(17, 17, 22, 0.06)";
+        const left = Math.min(x1, x2);
+        c.fillRect(left, area.top, Math.abs(x1 - x2), area.bottom - area.top);
+      }
+
+      const drawBar = (x, color, dash = []) => {
+        if (x === null) return;
+        c.strokeStyle = color;
+        c.lineWidth = 1.75;
+        c.setLineDash(dash);
+        c.beginPath();
+        c.moveTo(x, area.top);
+        c.lineTo(x, area.bottom);
+        c.stroke();
+        c.setLineDash([]);
+
+        c.fillStyle = color;
+        c.beginPath();
+        c.arc(x, area.top, 3, 0, Math.PI * 2);
+        c.fill();
+      };
+
+      drawBar(x2, col2, dash2);
+      drawBar(x1, col1, []);
+      c.restore();
+    },
+  };
+  plugins.push(playheadPlugin);
+
   const yTicks = {
     color: tickColor,
     font: { family: "'JetBrains Mono', monospace", size: 11 },
@@ -277,16 +347,11 @@ const renderCharts = (data) => {
   const d2 = data.driver2 || null;
   const turns = data.circuit_info?.turns || [];
 
-  let c1 = d1.team_color ? `#${d1.team_color.replace("#", "")}` : "#ff0000";
-  let c2 = d2
-    ? d2.team_color
-      ? `#${d2.team_color.replace("#", "")}`
-      : "#0000ff"
-    : null;
-
-  if (d2 && c1.toLowerCase() === c2.toLowerCase()) {
-    c2 = adjustColor(c1, 40);
-  }
+  const { c1, c2, d2Dash } = resolveComparisonColors(
+    d1.team_color,
+    d2 ? d2.team_color || "#0000ff" : null,
+    { fallback1: "#ff0000", fallback2: "#0000ff" },
+  );
 
   const buildDatasets = (key, isDrs = false) =>
     [d1, d2].filter(Boolean).map((d, idx) => ({
@@ -304,6 +369,7 @@ const renderCharts = (data) => {
       borderColor: idx === 0 ? c1 : c2,
       backgroundColor: idx === 0 ? c1 : c2,
       borderWidth: 1.5,
+      borderDash: idx === 1 ? d2Dash : [],
       fill: false,
       tension: 0,
       stepped: isDrs ? "before" : false,
@@ -348,6 +414,14 @@ const scheduleRender = (data = props.telemetryData) => {
   }
 };
 
+watch(
+  () => props.playhead,
+  () => {
+    chartInstances.forEach((chart) => {
+      if (chart) chart.draw();
+    });
+  },
+);
 watch(() => props.telemetryData, scheduleRender, { deep: true });
 watch([() => props.theme, unitSystem], () => {
   if (props.telemetryData) scheduleRender();

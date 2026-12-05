@@ -51,12 +51,52 @@ export function formatLapTimeString(timeStr) {
   return `${parseInt(parts[1], 10)}:${parseFloat(parts[2]).toFixed(3).padStart(6, "0")}`;
 }
 
-export function adjustColor(color, amount) {
-  return `#${color.replace(/^#/, "").replace(/../g, (hex) =>
-    Math.min(255, Math.max(0, parseInt(hex, 16) + amount))
-      .toString(16)
-      .padStart(2, "0"),
-  )}`;
+function hexToRgb(hex) {
+  const clean = String(hex || "").replace(/^#/, "");
+  if (clean.length !== 6) return null;
+  const num = parseInt(clean, 16);
+  return Number.isNaN(num)
+    ? null
+    : [(num >> 16) & 255, (num >> 8) & 255, num & 255];
+}
+
+/**
+ * Resolve high-contrast comparison colors for two drivers.
+ * When drivers share a team (or have visually colliding colors), keeps Driver 1
+ * in the official team color (solid) and picks a high-contrast companion color
+ * + dashed stroke ([6, 4]) for Driver 2 — no hardcoded teams.
+ */
+export function resolveComparisonColors(
+  rawColor1,
+  rawColor2,
+  { fallback1 = "#3671C6", fallback2 = "#229971" } = {},
+) {
+  const norm = (c, fb) =>
+    c && typeof c === "string" ? `#${c.replace(/^#/, "")}` : fb;
+
+  const c1 = norm(rawColor1, fallback1);
+  if (!rawColor2) return { c1, c2: null, isSameTeam: false, d2Dash: [] };
+  const c2Raw = norm(rawColor2, fallback2);
+
+  const rgb1 = hexToRgb(c1);
+  const rgb2 = hexToRgb(c2Raw);
+  const tooClose =
+    c1.toLowerCase() === c2Raw.toLowerCase() ||
+    (rgb1 &&
+      rgb2 &&
+      Math.hypot(
+        (rgb1[0] - rgb2[0]) * 0.85,
+        rgb1[1] - rgb2[1],
+        (rgb1[2] - rgb2[2]) * 0.7,
+      ) < 75);
+
+  if (!tooClose) return { c1, c2: c2Raw, isSameTeam: false, d2Dash: [] };
+
+  // Warm yellow/orange primary (high R + G, low B) -> Sky Cyan; otherwise -> Warm Gold
+  const isWarmOrangeYellow =
+    rgb1 && rgb1[0] > 170 && rgb1[1] > 90 && rgb1[2] < 110;
+  const c2 = isWarmOrangeYellow ? "#06B6D4" : "#F59E0B";
+  return { c1, c2, isSameTeam: true, d2Dash: [6, 4] };
 }
 
 function persistedRef(key, allowed, fallback) {
