@@ -378,3 +378,8 @@ export async function getLiveSnapshot({ signal } = {}) {
   }
   return await res.json();
 }
+
+export const getLiveRadioAudioUrl = (audioPath) =>
+  audioPath
+    ? `${API_BASE_URL}/live/radio-audio?${new URLSearchParams({ path: audioPath })}`
+    : "";

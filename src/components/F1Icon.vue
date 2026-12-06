@@ -196,6 +196,41 @@
       <line x1="18" y1="6" x2="6" y2="18" />
       <line x1="6" y1="6" x2="18" y2="18" />
     </template>
+
+    <!-- Radio -->
+    <template v-else-if="name === 'radio'">
+      <path d="M4 13a8 8 0 0 1 16 0" />
+      <rect x="2.5" y="13" width="3.5" height="6" rx="1.5" />
+      <rect x="18" y="13" width="3.5" height="6" rx="1.5" />
+      <path d="M19.5 19a3 3 0 0 1-3 2.5H12" />
+    </template>
+
+    <!-- Play -->
+    <template v-else-if="name === 'play'">
+      <polygon points="7 4.5 19 12 7 19.5" fill="currentColor" />
+    </template>
+
+    <!-- Pause -->
+    <template v-else-if="name === 'pause'">
+      <rect
+        x="6.5"
+        y="5"
+        width="3.5"
+        height="14"
+        rx="1"
+        fill="currentColor"
+        stroke="none"
+      />
+      <rect
+        x="14"
+        y="5"
+        width="3.5"
+        height="14"
+        rx="1"
+        fill="currentColor"
+        stroke="none"
+      />
+    </template>
   </svg>
 </template>
 
