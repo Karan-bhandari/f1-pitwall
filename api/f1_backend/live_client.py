@@ -1,6 +1,5 @@
 from datetime import datetime, timezone
 import json
-import logging
 import os
 import threading
 import time
@@ -13,10 +12,10 @@ from websockets.sync.client import connect as ws_connect
 
 from .utils import get_historical_team_color, safe_float, safe_int
 
-logger = logging.getLogger(__name__)
-
 NEGOTIATE_URL = "https://livetiming.formula1.com/signalrcore/negotiate"
 SIGNALR_URL = "wss://livetiming.formula1.com/signalrcore"
+STATIC_BASE_URL = "https://livetiming.formula1.com/static"
+_MAX_RADIO_AUDIO_BYTES = 5 * 1024 * 1024
 
 LIVE_TOPICS = [
     "SessionInfo",
@@ -30,6 +29,7 @@ LIVE_TOPICS = [
     "TimingAppData",
     "TimingStats",
     "RaceControlMessages",
+    "TeamRadio",
 ]
 
 TRACK_STATUS_MAP = {
@@ -52,6 +52,79 @@ class LiveAuthError(Exception):
 
 class LiveUpstreamError(Exception):
     """Raised when the Formula 1 SignalR upstream times out or returns invalid data."""
+
+
+class LiveMediaNotFoundError(Exception):
+    """Raised when a requested live media clip is not found upstream."""
+
+
+def validate_radio_static_path(raw_path: str) -> str:
+    """Validate and normalize a relative F1 static TeamRadio .mp3 path."""
+    if not isinstance(raw_path, str):
+        raise ValueError("Invalid radio clip path.")
+    cleaned = raw_path.strip().lstrip("/")
+    if (
+        not cleaned
+        or cleaned.endswith("/")
+        or not cleaned.isprintable()
+        or any(tok in cleaned for tok in ("..", "\\", "://", "?", "#"))
+    ):
+        raise ValueError("Invalid radio clip path.")
+    parts = [seg for seg in cleaned.split("/") if seg]
+    if (
+        len(parts) < 3
+        or "." in parts
+        or not (len(parts[0]) == 4 and parts[0].isdigit())
+        or parts[-2] != "TeamRadio"
+        or not parts[-1].lower().endswith(".mp3")
+        or len(parts[-1]) <= 4
+    ):
+        raise ValueError("Invalid radio clip path.")
+    return "/".join(parts)
+
+
+def _fetch_radio_once(url: str, token_value: str, timeout: float) -> bytes:
+    try:
+        resp = requests.get(
+            url,
+            headers={
+                "Authorization": f"Bearer {token_value}",
+                "User-Agent": "BestHTTP",
+            },
+            stream=True,
+            timeout=timeout,
+            allow_redirects=False,
+        )
+    except requests.RequestException as exc:
+        raise LiveUpstreamError(
+            f"TeamRadio audio fetch failed: {type(exc).__name__}"
+        ) from exc
+
+    with resp:
+        if resp.status_code == 404:
+            raise LiveMediaNotFoundError("Team radio audio clip not found.")
+        if resp.status_code != 200:
+            raise LiveUpstreamError(
+                f"TeamRadio audio failed with HTTP {resp.status_code}"
+            )
+
+        chunks, total = [], 0
+        for chunk in resp.iter_content(chunk_size=32768):
+            total += len(chunk)
+            if total > _MAX_RADIO_AUDIO_BYTES:
+                raise LiveUpstreamError("TeamRadio audio exceeded size limit.")
+            if chunk:
+                chunks.append(chunk)
+        if not chunks:
+            raise LiveUpstreamError("Empty TeamRadio audio response.")
+        return b"".join(chunks)
+
+
+def fetch_radio_audio(static_path: str, timeout: float = 8.0) -> bytes:
+    """Fetch an authenticated F1 TeamRadio .mp3 clip from livetiming.formula1.com."""
+    quoted = urllib.parse.quote(validate_radio_static_path(static_path), safe="/-_.~")
+    url = f"{STATIC_BASE_URL}/{quoted}"
+    return _with_auth_retry(lambda tok: _fetch_radio_once(url, tok, timeout))
 
 
 def _dict(obj: dict, key: str) -> dict:
@@ -184,6 +257,18 @@ def _fetch_once(token_value: str, timeout: float) -> dict:
     if sess.cookies:
         ws_headers["Cookie"] = "; ".join(f"{c.name}={c.value}" for c in sess.cookies)
 
+    sub_payload = (
+        json.dumps(
+            {
+                "type": 1,
+                "invocationId": "1",
+                "target": "Subscribe",
+                "arguments": [LIVE_TOPICS],
+            }
+        )
+        + "\x1e"
+    )
+
     try:
         with ws_connect(
             ws_url,
@@ -203,93 +288,143 @@ def _fetch_once(token_value: str, timeout: float) -> dict:
                         )
                     break
 
-            sub_payload = (
-                json.dumps(
-                    {
-                        "type": 1,
-                        "invocationId": "1",
-                        "target": "Subscribe",
-                        "arguments": [LIVE_TOPICS],
-                    }
-                )
-                + "\x1e"
-            )
             ws.send(sub_payload)
 
             deadline = time.monotonic() + timeout
             while time.monotonic() < deadline:
                 remaining = max(0.25, deadline - time.monotonic())
                 raw_msg = ws.recv(timeout=remaining)
-                for frame in str(raw_msg).split("\x1e"):
-                    if not frame.strip():
-                        continue
-                    parsed = json.loads(frame)
-                    if (
-                        parsed.get("type") == 3
-                        and str(parsed.get("invocationId")) == "1"
-                    ):
-                        if parsed.get("error"):
-                            raise LiveUpstreamError(
-                                f"SignalR Subscribe error: {parsed['error']}"
-                            )
-                        result = parsed.get("result")
-                        if isinstance(result, dict) and result:
-                            return result
-                        raise LiveUpstreamError(
-                            "Empty snapshot received from F1 SignalR hub."
-                        )
+                result = _extract_subscribe_result(str(raw_msg))
+                if result is not None:
+                    return result
 
             raise LiveUpstreamError("Timed out waiting for F1 SignalR snapshot.")
     except LiveUpstreamError:
         raise
     except TimeoutError as exc:
         raise LiveUpstreamError("Timed out waiting for F1 SignalR snapshot.") from exc
-    except (WebSocketException, OSError, ValueError) as exc:
+    except WebSocketException:
+        return _fetch_via_long_polling(
+            sess, conn_token, token_value, sub_payload, timeout
+        )
+    except (OSError, ValueError) as exc:
         raise LiveUpstreamError(
             f"SignalR WebSocket error: {type(exc).__name__}"
         ) from exc
 
 
-def _is_auth_error_message(message: str) -> bool:
-    lowered = message.lower()
-    return (
-        "401" in lowered
-        or "unauthorized" in lowered
-        or "forbidden" in lowered
-        or "403" in lowered
-    )
+def _extract_subscribe_result(raw_msg: str) -> dict | None:
+    for frame in raw_msg.split("\x1e"):
+        if not frame.strip():
+            continue
+        parsed = json.loads(frame)
+        if parsed.get("type") == 3 and str(parsed.get("invocationId")) == "1":
+            if parsed.get("error"):
+                raise LiveUpstreamError(f"SignalR Subscribe error: {parsed['error']}")
+            result = parsed.get("result")
+            if isinstance(result, dict) and result:
+                return result
+            raise LiveUpstreamError("Empty snapshot received from F1 SignalR hub.")
+    return None
+
+
+def _fetch_via_long_polling(
+    sess: requests.Session,
+    conn_token: str,
+    token_value: str,
+    sub_payload: str,
+    timeout: float,
+) -> dict:
+    """Fallback to standard SignalR Core HTTP LongPolling when WebSocket upgrades are blocked."""
+    lp_url = f"https://livetiming.formula1.com/signalrcore?{urllib.parse.urlencode({'id': conn_token})}"
+    auth_headers = {"Authorization": f"Bearer {token_value}"}
+    post_headers = {**auth_headers, "Content-Type": "text/plain"}
+    deadline = time.monotonic() + timeout
+
+    try:
+        r_hs = sess.post(
+            lp_url,
+            headers=post_headers,
+            data='{"protocol":"json","version":1}\x1e',
+            timeout=min(5.0, timeout),
+        )
+        if r_hs.status_code != 200:
+            raise LiveUpstreamError(
+                f"SignalR LongPolling handshake failed with HTTP {r_hs.status_code}"
+            )
+        r_ack = sess.get(lp_url, headers=auth_headers, timeout=min(5.0, timeout))
+        if r_ack.status_code != 200:
+            raise LiveUpstreamError(
+                f"SignalR LongPolling poll failed with HTTP {r_ack.status_code}"
+            )
+        r_sub = sess.post(
+            lp_url,
+            headers=post_headers,
+            data=sub_payload,
+            timeout=min(5.0, timeout),
+        )
+        if r_sub.status_code != 200:
+            raise LiveUpstreamError(
+                f"SignalR LongPolling subscribe failed with HTTP {r_sub.status_code}"
+            )
+
+        while time.monotonic() < deadline:
+            remaining = max(0.5, deadline - time.monotonic())
+            r_poll = sess.get(lp_url, headers=auth_headers, timeout=remaining)
+            if r_poll.status_code == 204:
+                break
+            if r_poll.status_code != 200:
+                raise LiveUpstreamError(
+                    f"SignalR LongPolling poll failed with HTTP {r_poll.status_code}"
+                )
+            if r_poll.text:
+                result = _extract_subscribe_result(r_poll.text)
+                if result is not None:
+                    return result
+
+        raise LiveUpstreamError("Timed out waiting for F1 SignalR snapshot.")
+    except LiveUpstreamError:
+        raise
+    except (requests.RequestException, ValueError) as exc:
+        raise LiveUpstreamError(
+            f"SignalR LongPolling error: {type(exc).__name__}"
+        ) from exc
+    finally:
+        try:
+            sess.delete(lp_url, headers=auth_headers, timeout=2.0)
+        except Exception:
+            pass
+
+
+def _is_auth_error(exc: Exception) -> bool:
+    msg = str(exc).lower()
+    return any(tok in msg for tok in ("401", "403", "unauthorized", "forbidden"))
+
+
+def _with_auth_retry(fn):
+    try:
+        return fn(_get_auth_token())
+    except LiveUpstreamError as exc:
+        if not _is_auth_error(exc):
+            raise
+    try:
+        return fn(_get_auth_token(force_renew=True))
+    except LiveUpstreamError as exc:
+        if _is_auth_error(exc):
+            raise LiveAuthError(
+                "Formula 1 live timing rejected the auth token."
+            ) from exc
+        raise
 
 
 def fetch_raw_snapshot(timeout: float = 8.0, force_refresh: bool = False) -> dict:
     """Fetch a raw F1 live timing snapshot, using a short-lived in-memory cache."""
-    if not force_refresh:
-        cached = _snapshot_cache.get()
-        if cached is not None:
-            return cached
-
+    if not force_refresh and (cached := _snapshot_cache.get()) is not None:
+        return cached
     with _fetch_lock:
-        if not force_refresh:
-            cached = _snapshot_cache.get()
-            if cached is not None:
-                return cached
-
-        token_value = _get_auth_token(force_renew=False)
-        try:
-            data = _fetch_once(token_value, timeout=timeout)
-        except LiveUpstreamError as exc:
-            if _is_auth_error_message(str(exc)):
-                token_value = _get_auth_token(force_renew=True)
-                try:
-                    data = _fetch_once(token_value, timeout=timeout)
-                except LiveUpstreamError as retry_exc:
-                    if _is_auth_error_message(str(retry_exc)):
-                        raise LiveAuthError(
-                            "Formula 1 live timing rejected the auth token."
-                        ) from retry_exc
-                    raise
-            else:
-                raise
-
+        if not force_refresh and (cached := _snapshot_cache.get()) is not None:
+            return cached
+        data = _with_auth_retry(lambda tok: _fetch_once(tok, timeout))
         _snapshot_cache.set(data)
         return data
 
@@ -723,6 +858,35 @@ def normalize_snapshot(raw: dict, fetched_at: str | None = None) -> dict:
         if isinstance(msg, dict)
     ]
 
+    team_radio = []
+    session_prefix = str(session_info.get("Path") or "").strip().strip("/")
+    if is_live and session_prefix:
+        by_num = {row["driver_number"]: row for row in standings}
+        for cap in reversed(_as_indexed_list(_dict(raw, "TeamRadio").get("Captures"))):
+            if not isinstance(cap, dict):
+                continue
+            clip_rel = str(cap.get("Path") or "").strip().lstrip("/")
+            try:
+                audio_path = validate_radio_static_path(f"{session_prefix}/{clip_rel}")
+            except ValueError:
+                continue
+            num = str(cap.get("RacingNumber") or "").strip()
+            drv = by_num.get(num) or {}
+            tla = drv.get("abbreviation") or num or "F1"
+            utc = str(cap.get("Utc") or "").strip()
+            team_radio.append(
+                {
+                    "id": f"{audio_path}:{utc}",
+                    "utc": utc,
+                    "driver_number": num,
+                    "abbreviation": tla,
+                    "full_name": drv.get("full_name") or tla,
+                    "team_name": drv.get("team_name", ""),
+                    "team_color": drv.get("team_color", "777777"),
+                    "audio_path": audio_path,
+                }
+            )
+
     best_sectors_summary = []
     for s_idx in range(3):
         winner = None
@@ -762,5 +926,6 @@ def normalize_snapshot(raw: dict, fetched_at: str | None = None) -> dict:
         "standings": standings,
         "best_sectors": best_sectors_summary,
         "race_control": race_control,
+        "team_radio": team_radio,
         "fetched_at": fetched_at or datetime.now(timezone.utc).isoformat(),
     }

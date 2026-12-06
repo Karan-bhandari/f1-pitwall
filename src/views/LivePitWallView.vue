@@ -14,6 +14,7 @@ import {
 } from "../utils.js";
 import LiveTimingTower from "../components/LiveTimingTower.vue";
 import RaceControlFeed from "../components/RaceControlFeed.vue";
+import TeamRadioFeed from "../components/TeamRadioFeed.vue";
 import F1Icon from "../components/F1Icon.vue";
 
 defineProps({ year: Number, theme: String });
@@ -39,6 +40,7 @@ const trackStatus = computed(() => snapshot.value?.track_status || null);
 const weather = computed(() => snapshot.value?.weather || null);
 const standings = computed(() => snapshot.value?.standings || []);
 const raceControl = computed(() => snapshot.value?.race_control || []);
+const teamRadio = computed(() => snapshot.value?.team_radio || []);
 const isLive = computed(() => Boolean(session.value?.is_live));
 
 const secondsAgo = computed(() => {
@@ -94,6 +96,10 @@ const trackTzLabel = computed(
   () => formatOffsetLabel(session.value?.gmt_offset) || "Track",
 );
 
+const activeZoneLabel = computed(() =>
+  effectiveTimeMode.value === "track" ? trackPlaceLabel.value : localTzLabel,
+);
+
 const formattedClockTime = computed(() => {
   const refUtc =
     session.value?.clock?.utc || new Date(nowTickMs.value).toISOString();
@@ -102,9 +108,7 @@ const formattedClockTime = computed(() => {
     gmtOffset: session.value?.gmt_offset,
     includeSeconds: false,
   });
-  const zoneTag =
-    effectiveTimeMode.value === "track" ? trackPlaceLabel.value : localTzLabel;
-  return `${formatted} · ${zoneTag}`;
+  return `${formatted} · ${activeZoneLabel.value}`;
 });
 
 const weatherItems = computed(() => {
@@ -436,13 +440,19 @@ onUnmounted(() => {
           />
         </div>
         <div class="rc-col">
+          <TeamRadioFeed
+            v-if="isLive"
+            :clips="teamRadio"
+            :paused="isPaused"
+            :time-mode="effectiveTimeMode"
+            :gmt-offset="session?.gmt_offset || ''"
+            :zone-label="activeZoneLabel"
+          />
           <RaceControlFeed
             :messages="raceControl"
             :time-mode="effectiveTimeMode"
             :gmt-offset="session?.gmt_offset || ''"
-            :zone-label="
-              effectiveTimeMode === 'track' ? trackPlaceLabel : localTzLabel
-            "
+            :zone-label="activeZoneLabel"
           />
         </div>
       </div>
@@ -702,12 +712,6 @@ html[data-theme="dark"] .track-pill.flag-red {
   border-color: var(--primary-color);
 }
 
-.ctrl-btn:focus-visible,
-.tz-btn:focus-visible {
-  outline: 2px solid var(--primary-color);
-  outline-offset: 2px;
-}
-
 .ctrl-btn:disabled {
   opacity: 0.6;
   cursor: not-allowed;
@@ -824,7 +828,7 @@ html[data-theme="dark"] .cond-wet {
 
 .pitwall-grid {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 300px;
+  grid-template-columns: minmax(0, 1fr) 320px;
   gap: 1rem;
   align-items: stretch;
 }
@@ -835,6 +839,12 @@ html[data-theme="dark"] .cond-wet {
   height: clamp(540px, 74vh, 860px);
   display: flex;
   flex-direction: column;
+  gap: 0.85rem;
+}
+
+.rc-col > * {
+  flex: 1 1 0;
+  min-height: 0;
 }
 
 .pitwall-key {
@@ -1009,6 +1019,10 @@ html[data-theme="dark"] .token-red {
   .tower-col,
   .rc-col {
     height: auto;
+  }
+
+  .rc-col > * {
+    flex: initial;
   }
 }
 
